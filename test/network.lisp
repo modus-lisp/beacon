@@ -168,7 +168,7 @@
   (let* ((dir (fresh-dir "policy"))
          (relay (start-relay (make-config :port 0 :dir (namestring dir) :io-threads 1 :verify-threads 1
                                           :query-threads 1 :sync nil
-                                          :event-policy (lambda (e) (case (event-kind e) (7 '(:drop "test")) (8 1)))
+                                          :event-policy (lambda (e) (case (event-kind e) (7 '(:drop "test")) (8 1) (9 '(:dup 1))))
                                           :retain-ephemeral (lambda (e) (= (event-kind e) 20002))
                                           :ephemeral-ttl 60))))
     (unwind-protect
@@ -189,6 +189,19 @@
                     (check "delayed event not there yet" (null (by-kind 8)))
                     (check "delayed event stored after the delay"
                            (wait-until (lambda () (by-kind 8)) :timeout 5))
+                    (let ((live '()) (eose nil) (sub (cl-nostr.relay:connect-relay (relay-url))))
+                      (unwind-protect
+                           (progn
+                             (cl-nostr.relay:subscribe sub (cl-nostr.filter:make-filter :kinds '(9) :authors (list me))
+                                                       :on-event (lambda (e rl) (declare (ignore rl)) (push e live))
+                                                       :on-eose (lambda (rl) (declare (ignore rl)) (setf eose t)))
+                             (wait-until (lambda () eose))
+                             (multiple-value-bind (ok) (publish-sync r (note alice "twice" :kind 9))
+                               (check "policy dup -> OK true" ok))
+                             (check "policy dup: a live subscriber gets the event twice"
+                                    (wait-until (lambda () (= 2 (length live))) :timeout 5))
+                             (check "policy dup: stored once" (= 1 (length (by-kind 9)))))
+                        (cl-nostr.relay:close-relay sub)))
                     (let ((since (- (unix-now) 30)))
                       (publish-sync r (note alice "kept" :kind 20002))
                       (publish-sync r (note alice "not kept" :kind 20001))

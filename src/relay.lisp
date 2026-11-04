@@ -59,8 +59,10 @@
   udp-secret
   ;; EVENT-POLICY: NIL, or a function of a parsed (not yet verified) EVENT, called on
   ;; an I/O thread.  It returns NIL to accept, :DROP or (:DROP "reason") to refuse
-  ;; with OK false "blocked: reason", or a positive number of seconds to accept now
-  ;; (OK true) and ingest that much later.  For test networks and operator policy.
+  ;; with OK false "blocked: reason", a positive number of seconds to accept now
+  ;; (OK true) and ingest that much later, or (:DUP SECONDS) to ingest it now and
+  ;; deliver it to live subscribers a second time SECONDS later (a duplicate
+  ;; delivery: the store still holds it once).  For test networks and operator policy.
   event-policy
   ;; RETAIN-EPHEMERAL: NIL, or a predicate on an ephemeral event.  Events it accepts
   ;; are kept in memory for EPHEMERAL-TTL seconds and returned, after the stored
@@ -337,7 +339,15 @@ arrived in a datagram: every OK below is then a no-op, so nothing is sent back."
                (sb-ext:schedule-timer (sb-ext:make-timer (lambda () (bqueue-push q (list nil e (now-us))))
                                                          :thread t :name "beacon-delay")
                                       verdict))
-             (return-from admit-event (send-ok c raw-id t "")))))
+             (return-from admit-event (send-ok c raw-id t "")))
+            ((and (consp verdict) (eq (car verdict) :dup) (realp (second verdict)))
+             ;; ingest as usual below; the second delivery goes straight to the fan-outs
+             (sb-ext:schedule-timer
+              (sb-ext:make-timer (lambda ()
+                                   (loop for fo across (relay-fanouts relay)
+                                         do (bqueue-push (fanout-q fo) (list :event e nil))))
+                                 :thread t :name "beacon-dup")
+              (max 0 (second verdict))))))
     (unless (bqueue-push (relay-verify-q relay) (list c e t0))
       (sb-ext:atomic-incf (stats-busy st))
       (send-ok c raw-id nil "rate-limited: relay is busy, try again"))))
