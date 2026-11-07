@@ -8,6 +8,8 @@
   :author "ynniv"
   :license "MIT"
   :depends-on ("secp256k1-fast"      ; BIP340 Schnorr (the curve multiply)
+               "natrium"             ; SHA-256 (with a midstate), SHA-1
+               "cram"                ; CRC-32 of every log record
                "json-simple"         ; the JSON reader
                "sb-bsd-sockets"      ; listening socket (SBCL contrib)
                "sb-posix")           ; fsync, pipe (SBCL contrib)
@@ -18,7 +20,7 @@
     :components
     ((:file "packages")
      (:file "util")       ; octet buffers, hex, utf-8, time, logging
-     (:file "hash")       ; SHA-256 (midstate), SHA-1, base64, SipHash-2-4, CRC32
+     (:file "hash")       ; SHA-256 (midstate), SHA-1, CRC32 from natrium/cram; base64, SipHash-2-4
      (:file "json")       ; JSON reader (json-simple) + NIP-01 writer
      (:file "event")      ; parse / validate / canonical id / stored form
      (:file "verify")     ; BIP340 verify with a decoded-pubkey cache
