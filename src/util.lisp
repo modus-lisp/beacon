@@ -192,10 +192,17 @@ the expected length."
   (- (get-universal-time) +unix-epoch+))
 
 (declaim (inline now-us))
+#-modus
 (defun now-us ()
   "A monotonic-enough microsecond clock for latency measurement."
   (multiple-value-bind (sec usec) (sb-ext:get-time-of-day)
     (+ (* sec 1000000) usec)))
+
+;;; Modus: CLOCK_MONOTONIC.  Its SB-EXT:GET-TIME-OF-DAY takes the seconds from the
+;;; wall clock and the microseconds from another clock, so their sum jumps by up to
+;;; a second -- and the relay's timers and token buckets are differences of this.
+#+modus
+(defun now-us () (floor (modus-int::%monotonic-ns) 1000))
 
 ;;; ---- logging ---------------------------------------------------------------
 

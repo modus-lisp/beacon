@@ -28,6 +28,12 @@
 ;;;; While the query runs, fanout parks matches in the subscription's PENDING
 ;;;; list; after EOSE the worker posts :LIVE and fanout flushes PENDING behind the
 ;;;; EOSE and delivers directly from then on.
+;;;;
+;;;; ON MODUS the pipeline is different (relay-modus.lisp): modus threads share no
+;;;; heap, so one owner thread holds every structure here and runs the protocol
+;;;; below as an event loop; only signature checks go to other threads.  The
+;;;; definitions marked #-modus are the threaded pipeline's and have modus
+;;;; counterparts there.
 
 (in-package #:beacon)
 
@@ -167,7 +173,7 @@
   (state :querying)                        ; :querying :live — written by fanout only
   (closed nil)                             ; set by the I/O thread; read by everyone
   (snapshot nil)                           ; FANNED when fanout registered it
-  (registered (sb-thread:make-semaphore))  ; signalled by fanout after :REGISTER
+  (registered #-modus (sb-thread:make-semaphore) #+modus nil) ; signalled by fanout after :REGISTER
   (pending '())
   (npending 0 :type fixnum)
   (regs '())                               ; (table-or-:kind key entry) for unregistering
@@ -289,6 +295,7 @@ reuse B, so delivering an event allocates nothing unless the socket is full."
 
 ;;; ---- protocol: the I/O-thread side --------------------------------------------------------
 
+#-modus
 (defun retire-sub (relay sub)
   "Close SUB from any thread: flag it (fanout and the query worker stop at once)
 and let the fanout thread take it out of the index."
@@ -316,6 +323,7 @@ and let the fanout thread take it out of the index."
                      (send-ok c raw-id nil (format nil "invalid: ~a" (invalid-event-reason err))))))))
         (admit-event relay c e raw-id t0)))))
 
+#-modus
 (defun admit-event (relay c e raw-id t0)
   "What happens to a parsed event after its JSON checked out, shared by the
 WebSocket and UDP paths.  C is the connection to answer, or NIL for an event that
@@ -501,6 +509,7 @@ rate limit comes before any decryption, which costs a curve multiply."
       (obuf-ascii b "}}"))
     (obuf-copy b)))
 
+#-modus
 (defun relay-stats-json (relay)
   (let ((st (relay-stats relay)) (store (relay-store relay)))
     (string-utf8
@@ -693,6 +702,7 @@ crash of the MACHINE can lose up to one interval."
 
 ;;; ---- starting and stopping ------------------------------------------------------------------
 
+#-modus
 (defun start-relay (&optional (config (make-config)))
   "Open the store and start serving.  Returns the relay."
   (let* ((store (open-store (config-dir config) :sync (config-sync config)))
@@ -745,6 +755,12 @@ crash of the MACHINE can lose up to one interval."
 
 (defun relay-port (relay) (server-port (relay-server relay)))
 
+#-modus
+(defun relay-event-count (relay)
+  "Live events in the relay's store."
+  (store-event-count (relay-store relay)))
+
+#-modus
 (defun stop-relay (relay)
   (stop-server (relay-server relay))
   (setf (relay-running relay) nil)

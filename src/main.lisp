@@ -56,11 +56,15 @@
       (:serve
        ;; a relay holds millions of objects in unboxed arrays and makes short-lived
        ;; garbage per message; a larger nursery means fewer stop-the-world pauses
-       (setf (sb-ext:bytes-consed-between-gcs) (* 256 1024 1024))
+       #-modus (setf (sb-ext:bytes-consed-between-gcs) (* 256 1024 1024))
        ;; the secret is better kept out of the process list: the environment is the fallback
        (unless (getf plist :udp-secret)
          (setf (getf plist :udp-secret) (sb-ext:posix-getenv "BEACON_UDP_SECRET")))
        (let ((relay (start-relay (apply #'make-config plist))))
+         ;; modus runs no Lisp on a signal, so there is no interrupt to catch: SIGINT ends it
+         #+modus
+         (loop (sleep 60) (log-msg 1 "~a" (sb-ext:octets-to-string (relay-stats-json relay))))
+         #-modus
          (handler-case
              (loop (sleep 60)
                    (log-msg 1 "~a" (sb-ext:octets-to-string (relay-stats-json relay))))

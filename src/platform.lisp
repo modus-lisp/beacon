@@ -12,6 +12,44 @@
 
 (in-package #:beacon)
 
+;;; ---- modus: raw descriptors --------------------------------------------------------
+;;; Modus has no sb-unix or sb-alien to stand on, and its collector copies, so a
+;;; syscall is never handed the address of a Lisp object.  Each thread that does
+;;; I/O here owns a BOUNCE BUFFER of raw memory (mmap'd, outside every heap): bytes
+;;; go through it on the way to and from a Lisp vector, and poll(2)'s struct pollfd
+;;; array is laid out in it.  Its live range is one syscall, so one per thread is
+;;; enough.  A thread modus started for the relay binds its own (WITH-THREAD-IO);
+;;; the main thread uses the global one, made on first use.
+
+#+modus
+(defconstant +raw-io-bytes+ 65536)
+#+modus
+(defvar *raw-io* 0 "This thread's bounce buffer, a raw address; 0 until made.")
+
+#+modus
+(defun %raw-alloc (bytes)
+  ;; mmap(NULL, bytes, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+  (let ((a (modus-int::syscall6 9 0 bytes 3 34 -1 0)))
+    (when (< a 4096) (error "beacon: mmap of ~d bytes failed (~d)" bytes a))
+    a))
+
+#+modus
+(defun %raw-free (address bytes) (modus-int::syscall3 11 address bytes 0))
+
+#+modus
+(defun %raw-io ()
+  (when (zerop *raw-io*) (setf *raw-io* (%raw-alloc +raw-io-bytes+)))
+  *raw-io*)
+
+#+modus
+(defmacro with-thread-io (&body body)
+  "BODY with a bounce buffer of this thread's own (see above)."
+  `(let ((*raw-io* (%raw-alloc +raw-io-bytes+)))
+     (unwind-protect (progn ,@body) (%raw-free *raw-io* +raw-io-bytes+))))
+
+#+modus
+(defun %fd-close (fd) (modus-int::syscall3 3 fd 0 0))
+
 (defun ignore-sigpipe ()
   ;; a write to a peer that has gone away must be an error code, not a signal
   (sb-sys:enable-interrupt sb-unix:sigpipe :ignore))
@@ -62,6 +100,7 @@ is in use: sb-bsd-sockets closes the fd when the object is collected."
 
 ;;; ---- raw non-blocking I/O ----------------------------------------------------------
 
+#-modus
 (defun fd-read (fd buf start end)
   "Read into BUF[START,END).  Returns the byte count, 0 at end of stream, :AGAIN
 when nothing is available, or :ERROR."
@@ -73,6 +112,7 @@ when nothing is available, or :ERROR."
           ((or (= errno sb-unix:ewouldblock) (= errno sb-unix:eintr)) :again)
           (t :error))))
 
+#-modus
 (defun fd-write (fd buf start end)
   "Write BUF[START,END).  Returns the byte count written (possibly short),
 :AGAIN when the socket buffer is full, or :ERROR."
@@ -81,6 +121,31 @@ when nothing is available, or :ERROR."
     (cond (n n)
           ((or (= errno sb-unix:ewouldblock) (= errno sb-unix:eintr)) :again)
           (t :error))))
+
+;;; Modus: the same contract, through the bounce buffer.  A read or write moves at
+;;; most +RAW-IO-BYTES+, which a non-blocking caller treats like any short count.
+;;; The descriptors are non-blocking, so these syscalls never park the thread.
+#+modus
+(defun fd-read (fd buf start end)
+  (declare (type octets buf) (type ufix start end))
+  (let* ((raw (%raw-io))
+         (n (modus-int::syscall3 0 fd raw (min (- end start) +raw-io-bytes+))))
+    (cond ((> n 0)
+           (dotimes (i n) (setf (aref buf (+ start i)) (modus-int::mem-ref (+ raw i) :u8)))
+           n)
+          ((= n 0) 0)
+          ((or (= n -11) (= n -4)) :again)          ; EAGAIN, EINTR
+          (t :error))))
+
+#+modus
+(defun fd-write (fd buf start end)
+  (declare (type octets buf) (type ufix start end))
+  (let* ((raw (%raw-io)) (len (min (- end start) +raw-io-bytes+)))
+    (dotimes (i len) (setf (modus-int::mem-ref (+ raw i) :u8) (aref buf (+ start i))))
+    (let ((n (modus-int::syscall3 1 fd raw len)))
+      (cond ((>= n 0) n)
+            ((or (= n -11) (= n -4)) :again)
+            (t :error)))))
 
 ;;; ---- poll(2) ----------------------------------------------------------------------
 ;;; A POLLSET is a Lisp (unsigned-byte 32) vector laid out as struct pollfd[]:
@@ -114,6 +179,7 @@ when nothing is available, or :ERROR."
 (declaim (inline pollset-revents))
 (defun pollset-revents (ps i) (ash (aref (pollset-words ps) (1+ (* 2 i))) -16))
 
+#-modus
 (defun pollset-wait (ps timeout-ms)
   "poll(2).  Returns the number of ready descriptors (0 on timeout or EINTR)."
   (let ((words (pollset-words ps)))
@@ -127,6 +193,22 @@ when nothing is available, or :ERROR."
       (declare (ignore errno))
       (if (and n (> n 0)) n 0))))
 
+;;; Modus: the words are copied into the bounce buffer -- they are already laid
+;;; out as struct pollfd[] -- and the revents copied back.  The wait is a
+;;; stop-the-world safe region (%GC-SAFE-BLOCK-3), so a thread parked in poll(2)
+;;; does not hold up another thread's collection.
+#+modus
+(defun pollset-wait (ps timeout-ms)
+  (let* ((words (pollset-words ps)) (n (pollset-n ps)) (raw (%raw-io)))
+    (when (> (* 8 n) +raw-io-bytes+) (error "beacon: ~d descriptors is more than one poll can take" n))
+    (dotimes (i (* 2 n)) (setf (modus-int::mem-ref (+ raw (* 4 i)) :u32) (aref words i)))
+    (let ((r (modus-int::%gc-safe-block-3 7 raw n timeout-ms)))
+      (cond ((> r 0)
+             (dotimes (i n)
+               (setf (aref words (1+ (* 2 i))) (modus-int::mem-ref (+ raw (+ 4 (* 8 i))) :u32)))
+             r)
+            (t 0)))))
+
 ;;; ---- a wakeup pipe ---------------------------------------------------------------
 ;;; Other threads hand an I/O thread work (bytes to send, a new connection) and
 ;;; then write one byte here so its poll(2) returns.
@@ -135,18 +217,32 @@ when nothing is available, or :ERROR."
   rfd wfd
   (armed 0 :type fixnum))           ; 1 while a wake byte is in flight
 
+#-modus
 (defun make-waker ()
   (multiple-value-bind (r w) (sb-unix:unix-pipe)
     (sb-posix:fcntl r sb-posix:f-setfl (logior (sb-posix:fcntl r sb-posix:f-getfl) sb-posix:o-nonblock))
     (sb-posix:fcntl w sb-posix:f-setfl (logior (sb-posix:fcntl w sb-posix:f-getfl) sb-posix:o-nonblock))
     (%make-waker r w)))
 
+#+modus
+(defun make-waker ()
+  ;; pipe2(fds, O_NONBLOCK | O_CLOEXEC)
+  (let* ((raw (%raw-io)) (r (modus-int::syscall3 293 raw (logior 2048 524288) 0)))
+    (when (< r 0) (error "beacon: pipe2 failed (~d)" r))
+    (%make-waker (modus-int::mem-ref raw :u32) (modus-int::mem-ref (+ raw 4) :u32))))
+
 (defvar *wake-byte* (make-octets 1))
 
+#-modus
 (defun wake (w)
   "Make the owner's poll return.  Coalesced: one byte in flight at a time."
   (when (zerop (sb-ext:compare-and-swap (waker-armed w) 0 1))
     (sb-unix:unix-write (waker-wfd w) *wake-byte* 0 1)))
+
+;;; Modus: not coalesced (there is no COMPARE-AND-SWAP on a slot); a byte per
+;;; call, and a full pipe (EAGAIN) already means the owner will wake.
+#+modus
+(defun wake (w) (fd-write (waker-wfd w) *wake-byte* 0 1))
 
 (defun drain-waker (w)
   "Consume pending wake bytes and re-arm.  The caller must look at its work
@@ -158,5 +254,7 @@ look, work enqueued after it writes a fresh byte."
   (sb-thread:barrier (:memory)))   ; store-load: the re-arm before the queue look
 
 (defun close-waker (w)
-  (sb-unix:unix-close (waker-rfd w))
-  (sb-unix:unix-close (waker-wfd w)))
+  #-modus (sb-unix:unix-close (waker-rfd w))
+  #-modus (sb-unix:unix-close (waker-wfd w))
+  #+modus (%fd-close (waker-rfd w))
+  #+modus (%fd-close (waker-wfd w)))

@@ -5,6 +5,12 @@
 ;;;; that did not grow up with it.  Raw WebSocket traffic, for the messages
 ;;;; cl-nostr has no API for (COUNT, malformed input), goes through
 ;;;; seal.websocket directly.
+;;;;
+;;;; ON MODUS the client side runs on the test's own thread too.  Modus threads share
+;;;; no heap, so cl-nostr there has no reader thread: waiting (WAIT-STEP) is what
+;;;; reads the relays and runs the callbacks, which is why WAIT-UNTIL calls it (on
+;;;; SBCL it is a SLEEP).  The two places that start a thread of their own have a
+;;;; #+modus arm that does the same thing without handing objects across threads.
 
 (in-package #:beacon.test)
 
@@ -16,7 +22,7 @@
   (let ((deadline (+ (get-internal-real-time) (* timeout internal-time-units-per-second))))
     (loop (when (funcall fn) (return t))
           (when (> (get-internal-real-time) deadline) (return nil))
-          (sleep 0.01))))
+          (cl-nostr.util:wait-step 0.01))))
 
 (defun nkey () (cl-nostr.keys:generate-keypair))
 
@@ -46,11 +52,31 @@
 (defun raw-exchange (ws text &key (timeout 5))
   "Send TEXT, return the first reply as a parsed vector."
   (seal.websocket:send-text ws text)
+  #+modus   ; read by readiness on this thread: a reader thread could not hand its string back
+  (let ((reply nil))
+    (wait-until (lambda () (setf reply (ignore-errors (seal.websocket:receive-text ws :wait nil))))
+                :timeout timeout)
+    (and reply (json-simple:parse reply)))
+  #-modus
   (let ((reply nil))
     (let ((th (sb-thread:make-thread (lambda () (setf reply (ignore-errors (seal.websocket:receive-text ws)))))))
       (wait-until (lambda () reply) :timeout timeout)
       (unless reply (ignore-errors (sb-thread:terminate-thread th))))
     (and reply (json-simple:parse reply))))
+
+#+modus
+(defun publish-stream (url texts)
+  "Send each of TEXTS on a WebSocket of this thread's own, then wait for every OK."
+  (let ((ws (seal.websocket:connect url)) (oks 0))
+    (unwind-protect
+         (progn
+           (dolist (text texts) (seal.websocket:send-text ws text))
+           (let ((deadline (+ (get-internal-real-time) (* 20 internal-time-units-per-second))))
+             (loop while (and (< oks (length texts)) (< (get-internal-real-time) deadline))
+                   do (let ((m (seal.websocket:receive-text ws :wait nil)))
+                        (if m (incf oks) (sleep 0.005))))))
+      (ignore-errors (seal.websocket:close-socket ws)))
+    oks))
 
 (defun http-get (path &key accept)
   (let ((s (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
@@ -123,8 +149,19 @@
                          (r2 (cl-nostr.relay:connect-relay (relay-url)))
                          (seen (make-hash-table :test 'equal)) (dups 0))
                     (unwind-protect
-                         (let ((pub (sb-thread:make-thread
-                                     (lambda () (dolist (e events) (cl-nostr.relay:publish r e))))))
+                         (let ((pub #-modus
+                                    (sb-thread:make-thread
+                                     (lambda () (dolist (e events) (cl-nostr.relay:publish r e))))
+                                    ;; modus: R belongs to this thread, so the publisher opens a
+                                    ;; connection of its own and is handed the events as text
+                                    #+modus
+                                    (sb-thread:make-thread
+                                     #'publish-stream
+                                     :arguments (list (relay-url)
+                                                      (mapcar (lambda (e)
+                                                                (concatenate 'string "[\"EVENT\","
+                                                                             (cl-nostr.event:event->json e) "]"))
+                                                              events)))))
                            (sleep 0.05)
                            (cl-nostr.relay:subscribe r2 (cl-nostr.filter:make-filter :authors (list (cl-nostr.keys:public-hex carol)) :limit 5000)
                                                      :on-event (lambda (e rl) (declare (ignore rl))
@@ -249,7 +286,7 @@
                 (author (beacon::hex-encode (cdr key)))
                 (live '()))
            (flet ((send (text) (udp-send sender port text))
-                  (stored () (store-event-count (beacon::relay-store relay)))
+                  (stored () (beacon::relay-event-count relay))
                   (counter (fn) (funcall fn stats)))
              (let ((good (sign-event-json key 1 "udp hello")))
                (send good)

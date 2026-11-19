@@ -32,8 +32,10 @@
      (:file "query")      ; planner + top-k executor over the indexes
      (:file "platform")   ; sockets, poll(2), nonblocking read/write
      (:file "websocket")  ; HTTP upgrade, frames, NIP-11
-     (:file "server")     ; I/O threads, connections, write queues
+     (:file "server" :if-feature (:not :modus))   ; I/O threads, connections, write queues
+     (:file "server-modus" :if-feature :modus)    ; modus: connections of one owner thread
      (:file "relay")      ; the Nostr protocol: EVENT REQ CLOSE COUNT, fanout
+     (:file "relay-modus" :if-feature :modus)     ; modus: the relay as one event loop
      (:file "main"))))    ; configuration + entry point
   :in-order-to ((test-op (test-op "beacon/test"))))
 
