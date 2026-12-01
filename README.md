@@ -216,7 +216,7 @@ QL='(load (merge-pathnames "quicklisp/setup.lisp" (user-homedir-pathname)))'
 
 LISP=${LISP:-sbcl}
 # store only: load 5M synthetic events, restart, measure GC and query latency
-$LISP --dynamic-space-size 32GB --eval "$QL" --eval '(ql:quickload :beacon)' \
+$LISP --dynamic-space-size 32GB --eval "$QL" --eval '(require :beacon)' \
      --load bench/gen.lisp --load bench/store-bench.lisp \
      --eval '(beacon.bench::store-bench :n 5000000 :dir "/tmp/beacon-bench/")' --quit
 
@@ -225,7 +225,7 @@ $LISP --dynamic-space-size 32GB --load bench/serve.lisp \
      --eval '(beacon.bench::serve :dir "/tmp/beacon-bench/" :port 47777)'
 
 # … and, in another process, the load
-$LISP --dynamic-space-size 32GB --eval "$QL" --eval '(ql:quickload :beacon/test)' \
+$LISP --dynamic-space-size 32GB --eval "$QL" --eval '(require :beacon/test)' \
      --load bench/gen.lisp --load bench/load.lisp \
      --eval '(beacon.bench::load-run :port 47777 :publishers 16 :publish-rate 1000 :listeners 10 :queriers 8 :seconds 15)'
 ```
