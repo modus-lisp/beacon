@@ -1,6 +1,6 @@
 ;;;; bench/store-bench.lisp — load N events into a store, restart it, time queries.
 ;;;;
-;;;;   sbcl --dynamic-space-size 32GB --load bench/store-bench.lisp \
+;;;;   $LISP --dynamic-space-size 32GB --load bench/store-bench.lisp \
 ;;;;        --eval '(beacon.bench:store-bench :n 5000000 :dir "/tmp/beacon-bench/")'
 
 (in-package #:beacon.bench)

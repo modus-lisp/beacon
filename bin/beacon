@@ -1,0 +1,42 @@
+":" ; exec "${LISP:-sbcl}" --script "$0" "$@"
+;;;; bin/beacon — run the relay, or compact its log.  `bin/beacon --help'.
+;;;;
+;;;; The first line is for sh: it runs this file with $LISP (default sbcl).  To Lisp it is
+;;;; a string and a comment, so the file is also plain Lisp: LOAD it in a running image.
+
+(require :asdf)
+
+;;; A relay keeps every event's index in the heap, and --script starts SBCL with its
+;;; default one (1 GB here).  So on SBCL, when the heap is smaller than BEACON_HEAP
+;;; (default 16GB, SBCL's --dynamic-space-size syntax), run this file again in a Lisp
+;;; started with that heap, and exit with its code.  --help needs no heap.
+#+sbcl
+(let* ((args (uiop:command-line-arguments))
+       (heap (or (uiop:getenv "BEACON_HEAP") "16GB"))
+       (end (or (position-if-not #'digit-char-p heap) (length heap)))
+       (unit (string-upcase (subseq heap end)))
+       (bytes (* (parse-integer heap :end end :junk-allowed t)
+                 (cond ((member unit '("KB" "K") :test #'string=) 1024)
+                       ((member unit '("GB" "G") :test #'string=) (expt 1024 3))
+                       ((member unit '("TB" "T") :test #'string=) (expt 1024 4))
+                       (t (expt 1024 2))))))          ; SBCL's default unit is MB
+  (when (and (< (sb-ext:dynamic-space-size) bytes)
+             (not (intersection args '("-h" "--help") :test #'string=)))
+    (uiop:quit
+     (nth-value 2 (uiop:run-program
+                   (list* (or (uiop:getenv "LISP") "sbcl") "--dynamic-space-size" heap
+                          "--script" (uiop:native-namestring *load-truename*) args)
+                   :input :interactive :output :interactive :error-output :interactive
+                   :ignore-error-status t)))))
+
+(let* ((repo (uiop:pathname-parent-directory-pathname (uiop:pathname-directory-pathname *load-truename*)))
+       (ql (merge-pathnames "quicklisp/setup.lisp" (user-homedir-pathname))))
+  (unless (or (find-package "QL") (not (probe-file ql))) (load ql))
+  ;; the repo's parent: the workspace, or CI's checkout directory with the siblings
+  (asdf:initialize-source-registry
+   `(:source-registry (:tree ,(uiop:pathname-parent-directory-pathname repo))
+                      (:exclude "vendor" "deps" ".claude" ".git") :inherit-configuration)))
+(handler-bind ((warning #'muffle-warning))
+  (let ((*standard-output* (make-broadcast-stream))) (asdf:load-system "beacon")))
+
+(uiop:quit (uiop:symbol-call '#:beacon '#:main (uiop:command-line-arguments)))

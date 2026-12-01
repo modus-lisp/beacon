@@ -36,10 +36,16 @@
      (:file "server-modus" :if-feature :modus)    ; modus: connections of one owner thread
      (:file "relay")      ; the Nostr protocol: EVENT REQ CLOSE COUNT, fanout
      (:file "relay-modus" :if-feature :modus)     ; modus: the relay as one event loop
-     (:file "main"))))    ; configuration + entry point
+     (:file "main"))))    ; the beacon command (bin/beacon): MAIN returns an exit code
   :in-order-to ((test-op (test-op "beacon/test"))))
 
 (defsystem "beacon/test"
   :depends-on ("beacon" "cl-nostr" "json-simple")   ; cl-nostr: an independent client to test against
-  :components ((:module "test" :serial t :components ((:file "test") (:file "network"))))
-  :perform (test-op (o c) (uiop:symbol-call '#:beacon.test '#:run)))
+  :components ((:module "test" :serial t
+                :components ((:file "test")
+                             (:file "network")
+                             (:file "cli-test"))))   ; bin/beacon's arguments, in the image
+  ;; RUN returns NIL on a failure, and test-op ignores what PERFORM returns: signal.
+  :perform (test-op (o c)
+             (unless (uiop:symbol-call '#:beacon.test '#:run) (error "beacon: test failures"))
+             (uiop:symbol-call '#:beacon.cli-test '#:run)))

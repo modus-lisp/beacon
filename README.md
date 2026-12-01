@@ -18,10 +18,16 @@ no TLS (put it behind a reverse proxy for `wss://`). No warranty (see
 ## Run it
 
 ```sh
-./run.sh --port 7777 --dir ./beacon-data --name "my relay"
-./run.sh compact --dir ./beacon-data     # offline: drop replaced/deleted/expired events
-./run-tests.sh                           # the test suite
+bin/beacon --port 7777 --dir ./beacon-data --name "my relay"
+bin/beacon compact --dir ./beacon-data   # offline: drop replaced/deleted/expired events
+bin/beacon --help                        # every option
+bin/test                                 # the test suite (offline; about 15 seconds)
 ```
+
+Both are Lisp files that run on `$LISP` (default `sbcl`): `LISP=modus bin/test`. In a
+running image, `(beacon:main '("--port" "7777"))` is the same command without a process.
+On SBCL, `bin/beacon` gives the relay a 16 GB heap (`BEACON_HEAP`; about 250 bytes an
+event) by starting `$LISP` again with it.
 
 Options (`src/main.lisp`): `--host`, `--port`, `--dir`, `--io-threads`,
 `--verify-threads`, `--query-threads`, `--fanout-threads`,
@@ -45,7 +51,7 @@ commit, live fanout), and share `events-per-second` / `event-burst` through a
 token bucket of their own.
 
 ```sh
-./run.sh --port 7777 --udp-port 7778
+bin/beacon --port 7777 --udp-port 7778
 nak event -k 1 -c "hello" --sec $(nak key generate) | nc -u -w1 127.0.0.1 7778
 ```
 
@@ -67,7 +73,7 @@ SHA-256) are in `src/nip44.lisp`, validated against the official NIP-44 vectors
 in `test/nip44.vectors.json` (paulmillr/nip44).
 
 ```sh
-./run.sh --port 7777 --udp-port 7778 --udp-secret "$(cat relay.hex)"
+bin/beacon --port 7777 --udp-port 7778 --udp-secret "$(cat relay.hex)"
 ```
 
 `test/network.lisp` (`run-udp-tests`) covers it end to end: valid, duplicate,
@@ -183,7 +189,7 @@ fsync spikes from other tenants; the relay-side stages are unchanged.
 
 ## Testing
 
-`./run-tests.sh` runs:
+`bin/test` runs:
 
 - the primitives against published vectors (SHA-256, SHA-1, SipHash, CRC32,
   BIP340), and the JSON reader on hostile input;
@@ -196,7 +202,8 @@ fsync spikes from other tenants; the relay-side stages are unchanged.
 - the relay over real sockets, driven by **cl-nostr**: publish, duplicate, bad
   signature, unicode round trip, live delivery, a subscriber that joins
   mid-stream and must see every one of 300 events exactly once, COUNT, CLOSED,
-  NOTICE, NIP-11, and durability across a restart.
+  NOTICE, NIP-11, and durability across a restart;
+- `bin/beacon`'s arguments and usage, in the image (`test/cli-test.lisp`).
 
 Each structural test has been shown to fail with the bug it targets put back
 (the model test with `until` ignored, the replay test with the original
@@ -207,17 +214,18 @@ Each structural test has been shown to fail with the bug it targets put back
 ```sh
 QL='(load (merge-pathnames "quicklisp/setup.lisp" (user-homedir-pathname)))'
 
+LISP=${LISP:-sbcl}
 # store only: load 5M synthetic events, restart, measure GC and query latency
-sbcl --dynamic-space-size 32GB --eval "$QL" --eval '(ql:quickload :beacon)' \
+$LISP --dynamic-space-size 32GB --eval "$QL" --eval '(ql:quickload :beacon)' \
      --load bench/gen.lisp --load bench/store-bench.lisp \
      --eval '(beacon.bench::store-bench :n 5000000 :dir "/tmp/beacon-bench/")' --quit
 
 # a relay over that store …
-sbcl --dynamic-space-size 32GB --load bench/serve.lisp \
+$LISP --dynamic-space-size 32GB --load bench/serve.lisp \
      --eval '(beacon.bench::serve :dir "/tmp/beacon-bench/" :port 47777)'
 
 # … and, in another process, the load
-sbcl --dynamic-space-size 32GB --eval "$QL" --eval '(ql:quickload :beacon/test)' \
+$LISP --dynamic-space-size 32GB --eval "$QL" --eval '(ql:quickload :beacon/test)' \
      --load bench/gen.lisp --load bench/load.lisp \
      --eval '(beacon.bench::load-run :port 47777 :publishers 16 :publish-rate 1000 :listeners 10 :queriers 8 :seconds 15)'
 ```

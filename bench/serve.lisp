@@ -1,5 +1,5 @@
 ;;;; bench/serve.lisp — run a relay for load testing, logging stats every 10 s.
-;;;;   sbcl --dynamic-space-size 32GB --load bench/serve.lisp --eval '(beacon.bench::serve :dir "/tmp/beacon-bench-5m/")'
+;;;;   $LISP --dynamic-space-size 32GB --load bench/serve.lisp --eval '(beacon.bench::serve :dir "/tmp/beacon-bench-5m/")'
 (load "~/quicklisp/setup.lisp")
 (let ((*compile-verbose* nil)) (ql:quickload :beacon :silent t))
 (defpackage #:beacon.bench (:use #:cl))
