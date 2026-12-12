@@ -35,6 +35,7 @@
      (:file "server" :if-feature (:not :modus))   ; I/O threads, connections, write queues
      (:file "server-modus" :if-feature :modus)    ; modus: connections of one owner thread
      (:file "relay")      ; the Nostr protocol: EVENT REQ CLOSE COUNT, fanout
+     (:file "udp-sub")    ; UDP subscriptions: challenge, sealed delivery
      (:file "relay-modus" :if-feature :modus)     ; modus: the relay as one event loop
      (:file "main"))))    ; the beacon command (bin/beacon): MAIN returns an exit code
   :in-order-to ((test-op (test-op "beacon/test"))))

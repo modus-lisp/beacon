@@ -34,7 +34,8 @@ Options (`src/main.lisp`): `--host`, `--port`, `--dir`, `--io-threads`,
 `--fsync always|interval|never`, `--fsync-interval-ms`, `--events-per-second`,
 `--event-burst`, `--reqs-per-second`, `--req-burst`, `--max-connections`,
 `--name`, `--description`, `--pubkey`, `--contact`, `--log-level`, `--udp-port`,
-`--udp-secret`.
+`--udp-secret` (UDP subscriptions: `make-config :udp-max-subscriptions`,
+`:udp-subscription-max-ttl`).
 `GET /stats` returns counters, latency percentiles and GC pauses as JSON.
 
 ## UDP ingest (single-datagram events)
@@ -81,6 +82,52 @@ forged, garbage and oversize datagrams, a live WebSocket subscriber, and silence
 back to the sender; then, through cl-nostr's sealed sender, an encrypted datagram
 opened and stored, one sealed to another key and one altered, both refused, and
 one whose ephemeral key begins with `{`.
+
+## UDP subscriptions (live events back, one datagram each)
+
+The same port also carries events *out*, so a client with no WebSocket or TCP
+stack (a microcontroller, a PDA on a serial IP link) can read as well as publish.
+The exchange (`src/udp-sub.lisp`):
+
+1. **Request.** The client sends an event of kind **20444** signed by the key it
+   wants deliveries sealed to. Its `content` is a JSON array of NIP-01 filters; a
+   `["ttl","<seconds>"]` tag sets the lifetime (default 300, at most
+   `udp-subscription-max-ttl`, 3600; `0` cancels). It may go in the clear or sealed
+   to the relay, like any datagram. The relay never stores or fans out this kind.
+2. **Challenge.** A datagram's source address proves nothing, so the relay sends
+   nothing to an address that has not answered it. A request without the right
+   `["challenge","<hex>"]` tag draws one datagram back, `["CHALLENGE","<hex>"]`,
+   and nothing else. The reply is sealed to the request's key and is smaller than
+   the request, so the port cannot be used to amplify traffic at a forged
+   address. The value is an HMAC of the key, the address and a five-minute window
+   under a per-process secret. The relay keeps no state for an unanswered request.
+3. **Live.** The client sends the request again with the challenge echoed. The
+   relay installs it (one subscription per key; a new request replaces the old)
+   and answers `["SUBSCRIBED",<ttl>]`. From then on, every new event that matches
+   arrives as `["EVENT",<event>]`, whether it came in by WebSocket or UDP. Live
+   events only: no stored events and no EOSE. An event too large for one datagram
+   is skipped.
+4. **Renew.** The client sends the request again before the TTL runs out, which
+   also keeps a NAT mapping open. A challenge stays valid for one window past its
+   own, so a client that renews at least every five minutes keeps its value; a
+   stale one gets a fresh CHALLENGE.
+
+Every relay-to-client datagram is a 32-byte ephemeral x-only pubkey followed by a
+NIP-44 v2 payload sealed to the subscriber, the same framing the relay accepts.
+Each subscription keeps one ephemeral key from install to expiry, so a delivery
+costs one ChaCha20 and one HMAC rather than a curve multiply. A sealed datagram
+shows only that its sender knew the subscriber's public key, so clients should
+check each delivered event's signature. `udp-max-subscriptions` (default 1024,
+`0` refuses all) bounds the table, and `GET /stats` reports `udp_subscriptions`.
+No `--udp-secret` is needed: only sealing requests *to* the relay needs one.
+
+cl-nostr's `udp-subscribe` / `udp-next-event` / `udp-unsubscribe`
+(`cl-nostr.udp`) are a client. `test/network.lisp`
+(`run-udp-subscription-tests`) covers the exchange from a plain socket (an unsigned
+request draws nothing; the challenge is smaller than the request and only the
+requester can open it; nothing is delivered before the echo; deliveries after it;
+`ttl 0` cancels) and end to end through cl-nostr, with requests sealed to the relay,
+a WebSocket event delivered by UDP, and an oversize event skipped.
 
 Two hooks, available from Lisp (`make-config`), not the command line:
 `:event-policy` (a function of each parsed EVENT: accept, refuse with a

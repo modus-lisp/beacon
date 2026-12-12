@@ -70,12 +70,93 @@
     s))
 
 (defun make-udp-socket (host port)
-  "A non-blocking UDP socket bound to HOST:PORT (port 0 = ephemeral).  The relay
-only ever READS from it: one datagram per FD-READ, and nothing is sent back."
+  "A non-blocking UDP socket bound to HOST:PORT (port 0 = ephemeral): one datagram
+per FD-RECVFROM, and what the relay sends back (UDP subscriptions) goes out by
+FD-SENDTO from the same port."
   (let ((s (make-instance 'sb-bsd-sockets:inet-socket :type :datagram :protocol :udp)))
     (sb-bsd-sockets:socket-bind s (parse-ipv4 host) port)
     (setf (sb-bsd-sockets:non-blocking-mode s) t)
     s))
+
+;;; ---- datagrams with an address -------------------------------------------------------
+;;; A UDP peer is one integer, its IPv4 address shifted left 16 bits OR its port: a
+;;; fixnum on a 64-bit Lisp, so a table keyed by it needs no consing.  The kernel's
+;;; struct sockaddr_in is 16 octets: family (2, little-endian), port and address in
+;;; network order, 8 octets of zero.
+
+(defun sockaddr-peer (sa)
+  "The peer integer of the struct sockaddr_in in the octet vector SA."
+  (logior (ash (logior (ash (aref sa 4) 24) (ash (aref sa 5) 16) (ash (aref sa 6) 8) (aref sa 7)) 16)
+          (ash (aref sa 2) 8) (aref sa 3)))
+
+(defun peer-sockaddr (peer sa)
+  "Fill the 16-octet vector SA with the struct sockaddr_in of PEER; returns SA."
+  (fill sa 0)
+  (setf (aref sa 0) 2
+        (aref sa 2) (ldb (byte 8 8) peer) (aref sa 3) (ldb (byte 8 0) peer)
+        (aref sa 4) (ldb (byte 8 40) peer) (aref sa 5) (ldb (byte 8 32) peer)
+        (aref sa 6) (ldb (byte 8 24) peer) (aref sa 7) (ldb (byte 8 16) peer))
+  sa)
+
+(defun peer-string (peer)
+  (format nil "~d.~d.~d.~d:~d" (ldb (byte 8 40) peer) (ldb (byte 8 32) peer)
+          (ldb (byte 8 24) peer) (ldb (byte 8 16) peer) (ldb (byte 16 0) peer)))
+
+#-modus
+(defun fd-recvfrom (fd buf)
+  "Read one datagram into BUF.  (values byte-count peer), or NIL when none is waiting."
+  (declare (type octets buf))
+  (let ((sa (make-octets 16))
+        (len (make-array 1 :element-type '(unsigned-byte 32) :initial-element 16)))
+    (let ((n (sb-sys:with-pinned-objects (buf sa len)
+               (sb-alien:alien-funcall
+                (sb-alien:extern-alien "recvfrom"
+                                       (function sb-alien:long sb-alien:int sb-alien:system-area-pointer
+                                                 sb-alien:unsigned-long sb-alien:int
+                                                 sb-alien:system-area-pointer sb-alien:system-area-pointer))
+                fd (sb-sys:vector-sap buf) (length buf) 0 (sb-sys:vector-sap sa) (sb-sys:vector-sap len)))))
+      (and (>= n 0) (values n (sockaddr-peer sa))))))
+
+#-modus
+(defun fd-sendto (fd buf peer)
+  "Send the octet vector BUF as one datagram to PEER.  T when the kernel took it."
+  (declare (type octets buf))
+  (let ((sa (peer-sockaddr peer (make-octets 16))))
+    (sb-sys:with-pinned-objects (buf sa)
+      (= (length buf)
+         (sb-alien:alien-funcall
+          (sb-alien:extern-alien "sendto"
+                                 (function sb-alien:long sb-alien:int sb-alien:system-area-pointer
+                                           sb-alien:unsigned-long sb-alien:int
+                                           sb-alien:system-area-pointer sb-alien:unsigned-int))
+          fd (sb-sys:vector-sap buf) (length buf) 0 (sb-sys:vector-sap sa) 16)))))
+
+;;; Modus: recvfrom(2) and sendto(2) through the bounce buffer, the datagram at its
+;;; front and the struct sockaddr_in and its length in its last 32 octets.
+#+modus
+(defconstant +raw-sockaddr+ (- +raw-io-bytes+ 32))
+
+#+modus
+(defun fd-recvfrom (fd buf)
+  (declare (type octets buf))
+  (let* ((raw (%raw-io)) (sa (+ raw +raw-sockaddr+)))
+    (setf (modus-int::mem-ref (+ sa 16) :u32) 16)
+    (let ((n (modus-int::syscall6 45 fd raw (min (length buf) +raw-sockaddr+) 0 sa (+ sa 16))))
+      (when (>= n 0)
+        (dotimes (i n) (setf (aref buf i) (modus-int::mem-ref (+ raw i) :u8)))
+        (let ((o (make-octets 16)))
+          (dotimes (i 16) (setf (aref o i) (modus-int::mem-ref (+ sa i) :u8)))
+          (values n (sockaddr-peer o)))))))
+
+#+modus
+(defun fd-sendto (fd buf peer)
+  (declare (type octets buf))
+  (let* ((raw (%raw-io)) (sa (+ raw +raw-sockaddr+)) (len (length buf))
+         (o (peer-sockaddr peer (make-octets 16))))
+    (when (<= len +raw-sockaddr+)
+      (dotimes (i len) (setf (modus-int::mem-ref (+ raw i) :u8) (aref buf i)))
+      (dotimes (i 16) (setf (modus-int::mem-ref (+ sa i) :u8) (aref o i)))
+      (= len (modus-int::syscall6 44 fd raw len 0 sa 16)))))
 
 (defun listener-port (s) (nth-value 1 (sb-bsd-sockets:socket-name s)))
 (defun socket-fd (s) (sb-bsd-sockets:socket-file-descriptor s))

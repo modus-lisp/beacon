@@ -364,3 +364,119 @@
       (when sub (ignore-errors (cl-nostr.relay:close-relay sub)))
       (ignore-errors (sb-bsd-sockets:socket-close sender))
       (stop-relay relay))))
+
+;;; ---- UDP subscriptions -----------------------------------------------------------------
+;;; The way back: cl-nostr's UDP-SUBSCRIBE against the relay, end to end, and a plain
+;;; socket for what the client hides -- the challenge comes back smaller than the
+;;; request and sealed to the request's key, and nothing else is sent to an address
+;;; that has not echoed it.
+
+(defun udp-receive (sock &optional (ms 500))
+  "The next datagram at SOCK within MS milliseconds, or NIL."
+  (when (udp-got-reply-p sock ms)
+    (let ((buf (make-array 2048 :element-type '(unsigned-byte 8))))
+      (multiple-value-bind (b n) (sb-bsd-sockets:socket-receive sock buf (length buf))
+        (declare (ignore b))
+        (subseq buf 0 n)))))
+
+(defun udp-request (kp filters-json &key (ttl 60) challenge (fake-sig nil))
+  "A plaintext UDP subscription request signed by KP, as octets."
+  (let ((e (cl-nostr.event:build-event
+            kp cl-nostr.udp:+subscription-kind+ filters-json
+            :tags (append (list (list "ttl" (princ-to-string ttl)))
+                          (when challenge (list (list "challenge" challenge)))))))
+    (when fake-sig
+      (setf (cl-nostr.event:event-sig e) (make-string 128 :initial-element #\0)))
+    (cl-nostr.udp:event->datagram e)))
+
+(defun udp-open-message (kp datagram)
+  "The relay's message in DATAGRAM, sealed to KP, as a parsed JSON array, or NIL."
+  (ignore-errors
+   (json-simple:parse (cl-nostr.util:utf8->string (cl-nostr.udp:open-datagram kp datagram)))))
+
+(defun udp-subscriptions (relay)
+  "Live UDP subscriptions, as the relay publishes them (the table itself is the
+owner thread's on modus)."
+  (beacon::stats-udp-subscriptions (beacon::relay-stats relay)))
+
+(defun run-udp-subscription-tests ()
+  (let* ((dir (fresh-dir "udp-sub"))
+         (relay (start-relay (make-config :port 0 :udp-port 0 :udp-secret *udp-relay-secret*
+                                          :dir (namestring dir) :io-threads 1
+                                          :verify-threads 2 :query-threads 1 :sync nil
+                                          :events-per-second 100000 :event-burst 100000)))
+         (*relay* relay)
+         (raw (make-instance 'sb-bsd-sockets:inet-socket :type :datagram :protocol :udp))
+         (sub nil) (ws nil))
+    (unwind-protect
+         (let* ((port (beacon::listener-port (beacon::relay-udp relay)))
+                (relay-pub (cl-nostr.keys:public-hex (cl-nostr.keys:keypair-from-secret *udp-relay-secret*)))
+                (author (nkey)) (other (nkey)) (watcher (nkey))
+                (filters-json (format nil "[{\"kinds\":[1],\"authors\":[\"~a\"]}]"
+                                      (cl-nostr.keys:public-hex author))))
+           (sb-bsd-sockets:socket-bind raw #(127 0 0 1) 0)
+           ;; ---- the guard, seen from a plain socket
+           (let ((request (udp-request watcher filters-json)))
+             (udp-send-octets raw port (udp-request watcher filters-json :fake-sig t))
+             (check "udp-sub: an unsigned request draws nothing" (null (udp-receive raw 300)))
+             (udp-send-octets raw port request)
+             (let* ((reply (udp-receive raw))
+                    (m (and reply (udp-open-message watcher reply))))
+               (check "udp-sub: a first request draws one CHALLENGE, sealed to the requester"
+                      (and m (equal (aref m 0) "CHALLENGE") (= 32 (length (aref m 1)))))
+               (check "udp-sub: the challenge is smaller than the request"
+                      (and reply (< (length reply) (length request))))
+               (check "udp-sub: someone else's key cannot open it"
+                      (and reply (null (udp-open-message other reply))))
+               (check "udp-sub: nothing is installed before the echo" (zerop (udp-subscriptions relay)))
+               (udp-send-octets raw port (udp-request watcher filters-json :challenge (make-string 32 :initial-element #\a)))
+               (let ((m2 (udp-open-message watcher (or (udp-receive raw) #()))))
+                 (check "udp-sub: a wrong echo draws a CHALLENGE again" (and m2 (equal (aref m2 0) "CHALLENGE"))))
+               (cl-nostr.udp:publish-datagram "127.0.0.1" port (note author "before the echo"))
+               (check "udp-sub: no event goes to an address that has not echoed"
+                      (null (udp-receive raw 500)))
+               (when m
+                 (udp-send-octets raw port (udp-request watcher filters-json :challenge (aref m 1)))
+                 (let ((m3 (udp-open-message watcher (or (udp-receive raw) #()))))
+                   (check "udp-sub: the echo installs it: SUBSCRIBED with the ttl"
+                          (and m3 (equal (aref m3 0) "SUBSCRIBED") (eql 60 (aref m3 1)))))
+                 (cl-nostr.udp:publish-datagram "127.0.0.1" port (note author "after the echo"))
+                 (let ((m4 (udp-open-message watcher (or (udp-receive raw 2000) #()))))
+                   (check "udp-sub: then a matching event arrives, sealed"
+                          (and m4 (equal (aref m4 0) "EVENT")
+                               (equal "after the echo" (gethash "content" (aref m4 1))))))
+                 (udp-send-octets raw port (udp-request watcher filters-json :ttl 0 :challenge (aref m 1)))
+                 (let ((m5 (udp-open-message watcher (or (udp-receive raw) #()))))
+                   (check "udp-sub: ttl 0 cancels it" (and m5 (equal (aref m5 0) "SUBSCRIBED") (eql 0 (aref m5 1)))))
+                 (check "udp-sub: and the table is empty again" (zerop (udp-subscriptions relay))))))
+           ;; ---- cl-nostr's client, end to end, its requests sealed to the relay
+           (setf sub (cl-nostr.udp:udp-subscribe "127.0.0.1" port watcher
+                                                 (list (cl-nostr.filter:make-filter
+                                                        :kinds '(1) :authors (list (cl-nostr.keys:public-hex author))))
+                                                 :relay-pubkey relay-pub :ttl 30))
+           (check "udp-sub: cl-nostr's client gets live (challenge answered inside UDP-NEXT-EVENT)"
+                  (progn (loop repeat 6 until (cl-nostr.udp:udp-subscription-live-p sub)
+                               do (cl-nostr.udp:udp-next-event sub :timeout 0.5))
+                         (cl-nostr.udp:udp-subscription-live-p sub)))
+           (cl-nostr.udp:publish-datagram "127.0.0.1" port (note other "not a match"))
+           (cl-nostr.udp:publish-datagram-encrypted "127.0.0.1" port (note author "sealed both ways") relay-pub)
+           (let ((e (cl-nostr.udp:udp-next-event sub :timeout 5)))
+             (check "udp-sub: the matching event, and only it, verified"
+                    (and e (string= "sealed both ways" (cl-nostr.event:event-content e))
+                         (cl-nostr.event:verify-event e))))
+           ;; an event in by WebSocket comes out by UDP; one too big for a datagram does not
+           (setf ws (cl-nostr.relay:connect-relay (relay-url)))
+           (publish-sync ws (note author (make-string 1400 :initial-element #\x)))
+           (publish-sync ws (note author "by websocket"))
+           (let ((e (cl-nostr.udp:udp-next-event sub :timeout 5)))
+             (check "udp-sub: a WebSocket event is delivered; the oversize one is skipped"
+                    (and e (string= "by websocket" (cl-nostr.event:event-content e)))))
+           (check "udp-sub: one subscription per key" (= 1 (udp-subscriptions relay)))
+           (cl-nostr.udp:udp-unsubscribe sub)
+           (setf sub nil)
+           (check "udp-sub: UDP-UNSUBSCRIBE empties the table"
+                  (wait-until (lambda () (zerop (udp-subscriptions relay))) :timeout 3)))
+      (when sub (ignore-errors (cl-nostr.udp:udp-unsubscribe sub)))
+      (when ws (ignore-errors (cl-nostr.relay:close-relay ws)))
+      (ignore-errors (sb-bsd-sockets:socket-close raw))
+      (stop-relay relay))))

@@ -50,7 +50,8 @@
                              (name "beacon") (description "A Nostr relay in pure Common Lisp.")
                              (pubkey nil) (contact nil)
                              (event-policy nil) (retain-ephemeral nil) (ephemeral-ttl 600)
-                             (udp-port nil) (udp-max-datagram 1472) (udp-secret nil))))
+                             (udp-port nil) (udp-max-datagram 1472) (udp-secret nil)
+                             (udp-max-subscriptions 1024) (udp-subscription-max-ttl 3600))))
   host port dir io-threads verify-threads query-threads fanout-threads sync fsync-interval-ms max-message max-subscriptions
   max-filters max-connections events-per-second event-burst reqs-per-second req-burst
   verify-queue query-queue name description pubkey contact
@@ -63,6 +64,10 @@
   ;; datagram may instead be NIP-44 v2 encrypted to the relay's public key (logged at
   ;; startup), so a passive observer cannot read the event.  Plaintext still works.
   udp-secret
+  ;; UDP-MAX-SUBSCRIPTIONS: how many keys may hold a UDP subscription at once (one
+  ;; each; see udp-sub.lisp), 0 to refuse them all.  UDP-SUBSCRIPTION-MAX-TTL: the
+  ;; longest a subscription lives without renewal, in seconds.
+  udp-max-subscriptions udp-subscription-max-ttl
   ;; EVENT-POLICY: NIL, or a function of a parsed (not yet verified) EVENT, called on
   ;; an I/O thread.  It returns NIL to accept, :DROP or (:DROP "reason") to refuse
   ;; with OK false "blocked: reason", a positive number of seconds to accept now
@@ -85,6 +90,7 @@
   (rejected 0 :type sb-ext:word) (invalid 0 :type sb-ext:word) (busy 0 :type sb-ext:word)
   (reqs 0 :type sb-ext:word) (counts 0 :type sb-ext:word) (delivered 0 :type sb-ext:word)
   (udp 0 :type sb-ext:word)                ; datagrams read from the UDP port
+  (udp-subscriptions 0 :type sb-ext:word)  ; live UDP subscriptions (a gauge; udp-sub.lisp)
   (ingest-hist (make-array +hist-buckets+ :element-type 'sb-ext:word :initial-element 0)
    :type (simple-array sb-ext:word (*)))
   (query-hist (make-array +hist-buckets+ :element-type 'sb-ext:word :initial-element 0)
@@ -141,7 +147,10 @@
   (fanouts #() :type simple-vector)       ; the fanout shards
   (udp nil)                               ; the UDP ingest socket, when UDP-PORT is set
   (udp-limit nil)                         ; its token bucket (a CSTATE), made with it
-  (udp-key nil))                          ; the relay's secret scalar, when UDP-SECRET is set
+  (udp-key nil)                           ; the relay's secret scalar, when UDP-SECRET is set
+  (udp-subs '())                          ; live UDP subscriptions (USUBs), replaced whole, never mutated
+  (udp-mac nil)                           ; 32 random octets keying the return-routability challenge
+  (udp-out nil))                          ; events for the UDP delivery thread (not on modus)
 
 ;;; A FANOUT shard owns the live subscriptions of the connections assigned to
 ;;; it (by connection id) and sees EVERY stored event, in serial order.  Each
@@ -366,6 +375,10 @@ arrived in a datagram: every OK below is then a no-op, so nothing is sent back."
 ;;; nothing about the sender is kept.  A single thread reads the socket, so the
 ;;; rate limit for the whole port is one token bucket with no lock.
 
+(defconstant +udp-sub-kind+ 20444
+  "The kind of a UDP subscription request (udp-sub.lisp).  Ephemeral, and consumed by
+the relay: never stored, never fanned out.")
+
 (defun udp-secret-key (hex)
   "The relay's secret key from its 64 hex digits, as a fixed 32-byte buffer (natrium's
 gossamer); the decoded heap bytes are wiped.  Signals unless it is in [1, n)."
@@ -389,7 +402,7 @@ pool refuses it."
         (and secret (<= 131 n) (= (aref buf 32) 2)
              (ignore-errors (parse-event-json (nip44-open-datagram secret buf n)))))))
 
-(defun udp-datagram (relay buf n)
+(defun udp-datagram (relay buf n peer)
   "Handle the N bytes at the front of BUF, one datagram.  Whatever is wrong with
 it -- too long, rate-limited, not an event, a bad signature -- the sender is told
 nothing, so the port looks the same to a prober as a port with nothing on it.  The
@@ -403,9 +416,9 @@ rate limit comes before any decryption, which costs a curve multiply."
       (sb-ext:atomic-incf (stats-busy st))
       (return-from udp-datagram nil))
     (let ((e (udp-parse relay buf n)))
-      (if e
-          (admit-event relay nil e (event-id-hex e) t0)
-          (sb-ext:atomic-incf (stats-invalid st))))))
+      (cond ((null e) (sb-ext:atomic-incf (stats-invalid st)))
+            ((= (event-kind e) +udp-sub-kind+) (udp-subscribe relay e peer n))
+            (t (admit-event relay nil e (event-id-hex e) t0))))))
 
 (defun udp-loop (relay)
   (let* ((sock (relay-udp relay)) (fd (socket-fd sock))
@@ -415,10 +428,10 @@ rate limit comes before any decryption, which costs a curve multiply."
       (pollset-add ps fd +pollin+)
       ;; the timeout is how often a stopping relay notices (RELAY-RUNNING)
       (when (plusp (pollset-wait ps 500))
-        (let ((n (fd-read fd buf 0 (length buf))))
-          (when (and (integerp n) (plusp n))
+        (multiple-value-bind (n peer) (fd-recvfrom fd buf)
+          (when (and n (plusp n))
             (sb-ext:atomic-incf (stats-udp (relay-stats relay)))
-            (udp-datagram relay buf n)))))))
+            (udp-datagram relay buf n peer)))))))
 
 (defun valid-sub-id-p (x) (and (stringp x) (<= 1 (length x) 64)))
 
@@ -513,10 +526,10 @@ rate limit comes before any decryption, which costs a curve multiply."
 (defun relay-stats-json (relay)
   (let ((st (relay-stats relay)) (store (relay-store relay)))
     (string-utf8
-     (format nil "{\"events\":~d,\"received\":~d,\"stored\":~d,\"duplicates\":~d,\"rejected\":~d,\"invalid\":~d,\"busy\":~d,\"reqs\":~d,\"counts\":~d,\"delivered\":~d,\"udp_datagrams\":~d,\"connections\":~d,\"verify_queue\":~d,\"query_queue\":~d,\"ingest_p50_us\":~d,\"ingest_p99_us\":~d,\"query_p50_us\":~d,\"query_p99_us\":~d,\"point_cache_hits\":~d,\"point_cache_misses\":~d,\"gc_count\":~d,\"gc_total_ms\":~d,\"gc_max_ms\":~d,\"gc_p99_ms\":~d,\"heap_mb\":~d,\"stage_p99_us\":[~{~d~^,~}],\"stage_max_us\":[~{~d~^,~}],\"io_busy_p99_us\":~d,\"io_busy_max_us\":~d}"
+     (format nil "{\"events\":~d,\"received\":~d,\"stored\":~d,\"duplicates\":~d,\"rejected\":~d,\"invalid\":~d,\"busy\":~d,\"reqs\":~d,\"counts\":~d,\"delivered\":~d,\"udp_datagrams\":~d,\"udp_subscriptions\":~d,\"connections\":~d,\"verify_queue\":~d,\"query_queue\":~d,\"ingest_p50_us\":~d,\"ingest_p99_us\":~d,\"query_p50_us\":~d,\"query_p99_us\":~d,\"point_cache_hits\":~d,\"point_cache_misses\":~d,\"gc_count\":~d,\"gc_total_ms\":~d,\"gc_max_ms\":~d,\"gc_p99_ms\":~d,\"heap_mb\":~d,\"stage_p99_us\":[~{~d~^,~}],\"stage_max_us\":[~{~d~^,~}],\"io_busy_p99_us\":~d,\"io_busy_max_us\":~d}"
              (store-event-count store) (stats-received st) (stats-stored st) (stats-duplicates st)
              (stats-rejected st) (stats-invalid st) (stats-busy st) (stats-reqs st) (stats-counts st)
-             (stats-delivered st) (stats-udp st) (server-connections (relay-server relay))
+             (stats-delivered st) (stats-udp st) (stats-udp-subscriptions st) (server-connections (relay-server relay))
              (bqueue-count (relay-verify-q relay)) (bqueue-count (relay-query-q relay))
              (hist-percentile (stats-ingest-hist st) 0.5) (hist-percentile (stats-ingest-hist st) 0.99)
              (hist-percentile (stats-query-hist st) 0.5) (hist-percentile (stats-query-hist st) 0.99)
@@ -604,9 +617,11 @@ rate limit comes before any decryption, which costs a curve multiply."
                   do (ecase status
                        (:stored (sb-ext:atomic-incf (stats-stored st))
                         (loop for fo across (relay-fanouts relay) do (bqueue-push (fanout-q fo) (list :event e detail)))
+                        (udp-notify relay e)
                         (send-ok c (event-id-hex e) t ""))
                        (:ephemeral (retain-ephemeral relay e)
                         (loop for fo across (relay-fanouts relay) do (bqueue-push (fanout-q fo) (list :event e nil)))
+                        (udp-notify relay e)
                         (send-ok c (event-id-hex e) t ""))
                        (:duplicate (sb-ext:atomic-incf (stats-duplicates st))
                         (send-ok c (event-id-hex e) t "duplicate: already have this event"))
@@ -734,8 +749,11 @@ crash of the MACHINE can lose up to one interval."
         (setf (relay-udp-key relay) key
               (relay-udp relay) (make-udp-socket (config-host config) (config-udp-port config))
               (relay-udp-limit relay) (make-cstate :event-tokens (float (config-event-burst config) 1d0)
-                                                   :refilled (now-us))))
+                                                   :refilled (now-us))
+              (relay-udp-mac relay) (random-octets 32)
+              (relay-udp-out relay) (make-bqueue :limit 4096)))
       (push (sb-thread:make-thread (lambda () (udp-loop relay)) :name "beacon-udp") (relay-threads relay))
+      (push (sb-thread:make-thread (lambda () (udp-out-loop relay)) :name "beacon-udp-out") (relay-threads relay))
       (log-msg 1 "beacon udp on ~a:~d~@[ (NIP-44 encrypted, relay pubkey ~a)~]"
                (config-host config) (listener-port (relay-udp relay))
                (and (relay-udp-key relay)
@@ -767,7 +785,8 @@ crash of the MACHINE can lose up to one interval."
   (dolist (q (list (relay-verify-q relay) (relay-query-q relay))) (bqueue-close q))
   ;; let the writer and fanout drain what was already accepted
   (dolist (th (relay-threads relay)) (ignore-errors (sb-thread:join-thread th :timeout 10)))
-  (when (relay-udp relay) (close-socket (relay-udp relay)))   ; its thread has been joined
+  (when (relay-udp relay) (close-socket (relay-udp relay)))   ; its threads have been joined
+  (when (relay-udp-out relay) (bqueue-close (relay-udp-out relay)))
   (bqueue-close (relay-writer-q relay))
   (loop for fo across (relay-fanouts relay) do (bqueue-close (fanout-q fo)))
   (close-store (relay-store relay))

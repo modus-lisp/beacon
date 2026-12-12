@@ -1,4 +1,4 @@
-;;;; src/nip44.lisp -- NIP-44 v2 decryption, for encrypted UDP datagrams.
+;;;; src/nip44.lisp -- NIP-44 v2: opening encrypted UDP datagrams, sealing deliveries.
 ;;;;
 ;;;; An encrypted datagram is the sender's ephemeral x-only pubkey (32 bytes)
 ;;;; followed by a NIP-44 v2 payload: version 2, a 32-byte nonce, the ChaCha20
@@ -164,3 +164,24 @@ decrypted."
 pubkey, then a NIP-44 v2 payload, both addressed to SECRET.  Signals on failure."
   (nip44-decrypt (nip44-conversation-key secret (subseq datagram 0 32))
                  (subseq datagram 32 n)))
+
+(defun nip44-encrypt (conversation-key plaintext &optional (nonce (random-octets 32)))
+  "The NIP-44 v2 payload (version byte first) of the PLAINTEXT octets (1 to 65535 of
+them) under CONVERSATION-KEY and the 32-octet NONCE.  The relay's sending side, for
+UDP subscription deliveries; NIP44-DECRYPT opens it."
+  (let ((len (length plaintext)))
+    (unless (<= 1 len 65535) (error "nip44: plaintext of ~d bytes" len))
+    (let ((padded (make-octets (+ 2 (nip44-calc-padded-len len)))))
+      (setf (aref padded 0) (ash len -8) (aref padded 1) (logand len 255))
+      (replace padded plaintext :start1 2)
+      (let* ((okm (hkdf-expand conversation-key nonce 76))
+             (ciphertext (chacha20-xor (subseq okm 0 32) (subseq okm 32 44) padded))
+             (mac (hmac-sha256 (subseq okm 44 76) (%cat nonce ciphertext)))
+             (version (make-octets 1)))
+        (setf (aref version 0) 2)
+        (%cat version nonce ciphertext mac)))))
+
+(defun nip44-sealed-size (plaintext-length)
+  "The octets of an encrypted datagram (ephemeral pubkey, then the NIP-44 v2 payload)
+carrying PLAINTEXT-LENGTH octets."
+  (+ 32 1 32 2 (nip44-calc-padded-len plaintext-length) 32))

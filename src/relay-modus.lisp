@@ -143,9 +143,11 @@ for the first."
               do (ecase status
                    (:stored (sb-ext:atomic-incf (stats-stored st))
                     (owner-fanout relay e)
+                    (udp-notify relay e)
                     (send-ok c (event-id-hex e) t ""))
                    (:ephemeral (retain-ephemeral relay e)
                     (owner-fanout relay e)
+                    (udp-notify relay e)
                     (send-ok c (event-id-hex e) t ""))
                    (:duplicate (sb-ext:atomic-incf (stats-duplicates st))
                     (send-ok c (event-id-hex e) t "duplicate: already have this event"))
@@ -221,10 +223,10 @@ right after its EOSE, and nothing is committed in between."
   "Every datagram waiting on the UDP socket, up to a bound per turn."
   (let ((fd (socket-fd (relay-udp relay))))
     (loop repeat 256 do
-      (let ((n (fd-read fd buf 0 (length buf))))
-        (unless (and (integerp n) (plusp n)) (return))
+      (multiple-value-bind (n peer) (fd-recvfrom fd buf)
+        (unless (and n (plusp n)) (return))
         (sb-ext:atomic-incf (stats-udp (relay-stats relay)))
-        (udp-datagram relay buf n)))))
+        (udp-datagram relay buf n peer)))))
 
 (defun relay-owner (handle)
   "The owner thread: open the store and serve until the handle's server stops.
@@ -250,7 +252,9 @@ Returns NIL, or the text of what stopped it from starting."
                   (relay-retained relay) '()
                   (relay-threads relay) '()
                   (relay-udp-limit relay) (make-cstate :event-tokens (float (config-event-burst config) 1d0)
-                                                       :refilled (now-us)))
+                                                       :refilled (now-us))
+                  (relay-udp-subs relay) '()
+                  (relay-udp-mac relay) (random-octets 32))
             (setf (owner-io o)
                   (make-ioloop server
                                :on-open (lambda (c) (relay-on-open relay c))
@@ -316,10 +320,10 @@ UDP paths alike.  Timers are the owner's; verification goes to the verify thread
 (defun relay-stats-json (relay)
   (let* ((st (relay-stats relay)) (server (relay-server relay)) (o *owner*))
     (string-utf8
-     (format nil "{\"events\":~d,\"received\":~d,\"stored\":~d,\"duplicates\":~d,\"rejected\":~d,\"invalid\":~d,\"busy\":~d,\"reqs\":~d,\"counts\":~d,\"delivered\":~d,\"udp_datagrams\":~d,\"connections\":~d,\"verify_queue\":~d,\"query_queue\":~d,\"ingest_p50_us\":~d,\"ingest_p99_us\":~d,\"query_p50_us\":~d,\"query_p99_us\":~d,\"point_cache_hits\":~d,\"point_cache_misses\":~d,\"io_busy_p99_us\":~d,\"io_busy_max_us\":~d}"
+     (format nil "{\"events\":~d,\"received\":~d,\"stored\":~d,\"duplicates\":~d,\"rejected\":~d,\"invalid\":~d,\"busy\":~d,\"reqs\":~d,\"counts\":~d,\"delivered\":~d,\"udp_datagrams\":~d,\"udp_subscriptions\":~d,\"connections\":~d,\"verify_queue\":~d,\"query_queue\":~d,\"ingest_p50_us\":~d,\"ingest_p99_us\":~d,\"query_p50_us\":~d,\"query_p99_us\":~d,\"point_cache_hits\":~d,\"point_cache_misses\":~d,\"io_busy_p99_us\":~d,\"io_busy_max_us\":~d}"
              (server-events server) (stats-received st) (stats-stored st) (stats-duplicates st)
              (stats-rejected st) (stats-invalid st) (stats-busy st) (stats-reqs st) (stats-counts st)
-             (stats-delivered st) (stats-udp st) (server-connections server)
+             (stats-delivered st) (stats-udp st) (stats-udp-subscriptions st) (server-connections server)
              (if o (hash-table-count (owner-inflight o)) 0)
              (if (relay-query-q relay) (bqueue-count (relay-query-q relay)) 0)
              (hist-percentile (stats-ingest-hist st) 0.5) (hist-percentile (stats-ingest-hist st) 0.99)
